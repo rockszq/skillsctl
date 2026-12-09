@@ -124,6 +124,16 @@ def is_under(path, root):
     return p == r or p.startswith(r + os.sep)
 
 
+def portable_tool_path(path, home=None):
+    """Write HOME-contained tool roots as ~/... while preserving external paths."""
+    full = os.path.abspath(os.path.expanduser(path))
+    base = os.path.abspath(os.path.expanduser(home or HOME))
+    if is_under(full, base):
+        rel = os.path.relpath(full, base)
+        return "~" if rel == "." else "~/" + rel.replace(os.sep, "/")
+    return full
+
+
 def _is_junk(name, is_dir):
     """陈旧备份与归档不属于 skill 内容：不复制、不参与哈希。"""
     low = name.lower()
@@ -696,8 +706,29 @@ def cmd_verify(args):
     m = load_manifest()
     errors, warnings, warns, extrefs = [], [], [], []
     seen, checked = set(), set()
+    raw_tools = getattr(args, "tool", None) or []
+    if isinstance(raw_tools, str):
+        raw_tools = [raw_tools]
+    requested = []
+    for value in raw_tools:
+        requested.extend(x.strip() for x in value.split(",") if x.strip())
+    unknown = [t for t in requested if t not in TOOL_ORDER]
+    if unknown:
+        raise SystemExit(f"unknown tool(s): {unknown}; choose from {list(TOOL_ORDER)}")
+    selected_tools = set(requested or TOOL_ORDER)
+    if requested:
+        selected_flavors = {
+            flavor
+            for ent in m["skills"].values()
+            for tool, flavor in ent["targets"].items()
+            if tool in selected_tools
+        }
+    else:
+        selected_flavors = {
+            flavor for ent in m["skills"].values() for flavor in ent["flavors"]
+        }
     for name, ent in sorted(m["skills"].items()):
-        for flavor in sorted(ent["flavors"]):
+        for flavor in sorted(set(ent["flavors"]) & selected_flavors):
             # 内容层自检：缺 SKILL.md / frontmatter 不合法会让工具静默丢载这个 skill
             if flavor in checked:
                 continue
@@ -715,7 +746,8 @@ def cmd_verify(args):
                 warnings.append(f"crlf-eol: {flavor} ({crlf} CRLF / {lf} LF)")
             if fm.get("name") != name:
                 errors.append(f"name-mismatch: {flavor} (name={fm.get('name')!r}, dir={name!r})")
-            elif not NAME_RE.match(name) and ent["targets"].get("dsh") == flavor:
+            elif (not NAME_RE.match(name) and "dsh" in selected_tools
+                  and ent["targets"].get("dsh") == flavor):
                 # DSH 的 SKILL_NAME 正则与本条一致；不合法它只打日志静默跳过，
                 # 其余三工具却宽容下划线——最容易漏的就是这种「一家不加载」。
                 # 只对 targets.dsh 指向的 flavor 告警：DSH 看不见的技能语法无关，
@@ -733,6 +765,8 @@ def cmd_verify(args):
                 else:
                     extrefs.append((flavor, len(miss)))
         for tool, flavor in sorted(ent["targets"].items()):
+            if tool not in selected_tools:
+                continue
             seen.add((tool, name))
             link = os.path.join(CTX["tools"][tool], name)
             target = os.path.join(CTX["skills"], flavor)
@@ -750,7 +784,7 @@ def cmd_verify(args):
             if got != want:
                 errors.append(f"hash-mismatch: {tool}/{name} ({got[:8]} != {want[:8]})")
     excluded = {(e["tool"], e["name"]) for e in m.get("excluded", [])}
-    for tool in TOOL_ORDER:
+    for tool in sorted(selected_tools):
         for name, rec in scan_tool(tool).items():
             if (tool, name) in seen or (tool, name) in excluded or name.startswith(EXCLUDE_PREFIX):
                 continue
@@ -1073,6 +1107,16 @@ def cmd_selftest(args):
     def chk(name, cond):
         checks.append((name, bool(cond)))
 
+    def verify_out(**kwargs):
+        buf = []
+        orig_log = globals()["log"]
+        globals()["log"] = lambda s: buf.append(str(s))
+        try:
+            rc = cmd_verify(argparse.Namespace(**kwargs))
+        finally:
+            globals()["log"] = orig_log
+        return rc, "\n".join(buf)
+
     saved = dict(CTX)
     tmp = tempfile.mkdtemp(prefix="skillctl-test-")
     try:
@@ -1113,6 +1157,31 @@ def cmd_selftest(args):
         chk("content readable", open(os.path.join(tools[t1], "same", "SKILL.md"), encoding="utf-8").read().endswith("body\n"))
         chk("variant kept", "oc" in open(os.path.join(tools[t1], "diff", "SKILL.md"), encoding="utf-8").read())
         chk("verify clean", cmd_verify(argparse.Namespace()) == 0)
+
+        # Scoped verify: a single-tool gate ignores drift outside the selected tool.
+        missing_link = os.path.join(tools[t0], "same")
+        remove_junction(missing_link)
+        chk("scoped verify ignores unselected missing link",
+            cmd_verify(argparse.Namespace(tool=[t2])) == 0)
+        chk("full verify still detects missing link",
+            cmd_verify(argparse.Namespace()) == 1)
+        cmd_link(argparse.Namespace(only="same", dry_run=False, ts=None))
+        unmanaged = os.path.join(tools["dsh"], "scoped-unmanaged")
+        os.makedirs(unmanaged)
+        _write(os.path.join(unmanaged, "SKILL.md"),
+               "---\nname: scoped-unmanaged\ndescription: demo\n---\nx\n")
+        rc, out = verify_out(tool=[t2])
+        chk("scoped verify ignores unselected unmanaged",
+            rc == 0 and "scoped-unmanaged" not in out)
+        rc, out = verify_out(tool=["dsh"])
+        chk("scoped verify reports selected unmanaged",
+            rc == 0 and "unmanaged: dsh/scoped-unmanaged" in out)
+        shutil.rmtree(unmanaged)
+        try:
+            cmd_verify(argparse.Namespace(tool=["not-a-tool"]))
+            chk("verify rejects unknown tool", False)
+        except SystemExit:
+            chk("verify rejects unknown tool", True)
 
         # 模拟漂移：把链接换成内容不同的真实目录
         j = os.path.join(tools[t2], "same")
@@ -1229,16 +1298,6 @@ def cmd_selftest(args):
         _write(os.path.join(gf, "SKILL.md"),
                "---\nname: gap\ndescription: gap demo\n---\nrun `scripts/ghost.py`\n")
 
-        def verify_out():
-            buf = []
-            orig_log = globals()["log"]
-            globals()["log"] = lambda s: buf.append(str(s))
-            try:
-                rc = cmd_verify(argparse.Namespace())
-            finally:
-                globals()["log"] = orig_log
-            return rc, "\n".join(buf)
-
         mg = load_manifest()
         mg["skills"]["gap"] = {"flavors": {"gap": {"hash": tree_hash(gf), "files": count_files(gf)}},
                               "targets": {}}
@@ -1319,14 +1378,20 @@ def cmd_selftest(args):
         chk("verify silent for non-kebab without dsh target", "dsh-name-grammar" not in out)
         # 真给 DSH 部署时（绕过 link 政策手工建链），verify 必须兜住
         mu = load_manifest()
-        mu["skills"]["under_score"]["targets"][TOOL_ORDER[-1]] = "under_score"
+        mu["skills"]["under_score"]["targets"]["dsh"] = "under_score"
         save_manifest(mu)
         chk("manual dsh deploy links",
-            _link_one("selftest", TOOL_ORDER[-1], "under_score",
+            _link_one("selftest", "dsh", "under_score",
                       load_manifest()["skills"]["under_score"], "under_score", False) == "linked")
         rc, out = verify_out()
         chk("verify warns for non-kebab with dsh target",
             "dsh-name-grammar: under_score" in out)
+        wb_rc, wb_out = verify_out(tool=[t0])
+        chk("scoped verify ignores unselected dsh grammar",
+            wb_rc == 0 and "dsh-name-grammar" not in wb_out)
+        dsh_rc, dsh_out = verify_out(tool=["dsh"])
+        chk("scoped verify reports selected dsh grammar",
+            dsh_rc == 0 and "dsh-name-grammar: under_score" in dsh_out)
         # link 是部署闸门：非 kebab 名不准上 dsh（cmd_add 拦 add，link 拦部署）
         chk("link refuses dsh target for non-kebab",
             cmd_link(argparse.Namespace(only="under_score", ts=None, dry_run=False)) == 1)
@@ -1334,7 +1399,7 @@ def cmd_selftest(args):
         del mu["skills"]["under_score"]
         save_manifest(mu)
         shutil.rmtree(wk, ignore_errors=True)
-        for _t in (TOOL_ORDER[0], TOOL_ORDER[-1]):
+        for _t in (TOOL_ORDER[0], "dsh"):
             _p = os.path.join(tools[_t], "under_score")
             if os.path.lexists(_p):
                 remove_junction(_p)
@@ -1367,6 +1432,54 @@ def cmd_selftest(args):
             globals()["log"] = orig_log
         chk("check-secrets flags unquoted env key", rc == 1 and "probe_cred.env" in "\n".join(buf))
         os.remove(probe)
+
+        # init/adopt must persist portable config, not just pass the helper unit test.
+        cfg_path = os.path.join(CTX["repo"], "tools.json")
+        if os.path.exists(cfg_path):
+            os.remove(cfg_path)
+        cmd_init(argparse.Namespace())
+        init_cfg = json.loads(open(cfg_path, encoding="utf-8").read())
+        chk("init writes portable tools config",
+            bool(init_cfg) and all(v.startswith("~/") for v in init_cfg.values()))
+
+        saved_home = globals()["HOME"]
+        saved_expanduser = os.path.expanduser
+        saved_tools = dict(CTX["tools"])
+        saved_order = TOOL_ORDER
+        fake_home = os.path.join(tmp, "fake-home")
+        fake_tool = os.path.join(fake_home, "fake-tool")
+        os.makedirs(fake_tool)
+
+        def fake_expanduser(path):
+            if path == "~":
+                return fake_home
+            if path.startswith("~/"):
+                return os.path.join(fake_home, path[2:])
+            return saved_expanduser(path)
+
+        globals()["HOME"] = fake_home
+        os.path.expanduser = fake_expanduser
+        try:
+            adopt_rc = cmd_adopt(argparse.Namespace(
+                tool="fake", path="~/fake-tool", create=False, link=False))
+            cfg = json.loads(open(cfg_path, encoding="utf-8").read())
+            chk("adopt writes portable HOME path",
+                adopt_rc == 0 and cfg.get("fake") == "~/fake-tool")
+            outside = os.path.join(tmp, "outside-tool")
+            os.makedirs(outside)
+            out_rc = cmd_adopt(argparse.Namespace(
+                tool="outside", path=outside, create=False, link=False))
+            cfg = json.loads(open(cfg_path, encoding="utf-8").read())
+            chk("adopt preserves external absolute path",
+                out_rc == 0 and os.path.isabs(cfg.get("outside", "")))
+            sibling = fake_home + "2"
+            chk("portable path respects HOME segment boundary",
+                os.path.isabs(portable_tool_path(os.path.join(sibling, "skills"))))
+        finally:
+            globals()["HOME"] = saved_home
+            os.path.expanduser = saved_expanduser
+            CTX["tools"] = saved_tools
+            globals()["TOOL_ORDER"] = saved_order
     finally:
         CTX.clear()
         CTX.update(saved)
@@ -1392,7 +1505,8 @@ def cmd_init(args):
     cfg = os.path.join(CTX["repo"], "tools.json")
     if not os.path.isfile(cfg):
         with open(cfg, "w", encoding="utf-8") as fh:
-            json.dump(DEFAULT_TOOLS, fh, ensure_ascii=False, indent=2)
+            portable = {k: portable_tool_path(v) for k, v in DEFAULT_TOOLS.items()}
+            json.dump(portable, fh, ensure_ascii=False, indent=2)
             fh.write("\n")
         log("created %s" % cfg)
     else:
@@ -1464,7 +1578,7 @@ def cmd_adopt(args):
             return 1
         os.makedirs(root, exist_ok=True)
     tools = load_tools(CTX["repo"])
-    tools[tool] = root
+    tools[tool] = portable_tool_path(root)
     path = os.path.join(CTX["repo"], "tools.json")
     with open(path, "w", encoding="utf-8") as fh:
         json.dump(tools, fh, ensure_ascii=False, indent=2)
@@ -1510,7 +1624,10 @@ def main():
     p_link.add_argument("--ts")
     p_link.set_defaults(fn=cmd_link)
 
-    sub.add_parser("verify").set_defaults(fn=cmd_verify)
+    p_verify = sub.add_parser("verify")
+    p_verify.add_argument("--tool", action="append",
+                          help="verify one tool only; repeat or use comma-separated names")
+    p_verify.set_defaults(fn=cmd_verify)
     sub.add_parser("status").set_defaults(fn=cmd_status)
 
     p_unify = sub.add_parser("unify")

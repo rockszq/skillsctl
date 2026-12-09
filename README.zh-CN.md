@@ -37,6 +37,10 @@ python skillctl.py link      # 为每个工具的每个 skill 建链接
 python skillctl.py verify    # 期望 0 error / 0 warning
 ```
 
+只改一个工具时，`verify --tool dsh` 把门禁收窄到该工具的 flavor 与链接；
+可重复传 `--tool` 或用逗号分隔。不传 `--tool` 则跑完整的跨工具门禁。
+`init` 与 `adopt` 会把 HOME 内路径写成 `~/...`，配置可跨机器迁移。
+
 `tools.json` 把工具名映射到它的 skills 目录：
 
 ```json

@@ -26,6 +26,7 @@ python skillctl.py doctor                 # environment + link diagnosis
 python skillctl.py adopt --tool T --path P  # connect a new agent
 python skillctl.py status                 # flavors per skill
 python skillctl.py verify                 # six-layer gate; non-zero means broken
+python skillctl.py verify --tool dsh      # scoped gate for one tool
 python skillctl.py refresh                # recompute hashes after any edit
 python skillctl.py add NAME --empty       # new skill skeleton
 python skillctl.py add NAME --from DIR    # bring an existing directory in

@@ -43,6 +43,11 @@ python skillctl.py link      # creates one link per tool and skill
 python skillctl.py verify    # expect 0 error / 0 warning
 ```
 
+For local work on one tool, `verify --tool dsh` narrows the gate to that
+tool's flavors and links; repeat `--tool` or pass a comma-separated list.
+Without `--tool`, the full cross-tool gate runs. Paths under HOME are written
+as `~/...` by `init` and `adopt`, so the config stays portable.
+
 `tools.json` maps a tool name to its skills directory:
 
 ```json
