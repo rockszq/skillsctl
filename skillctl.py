@@ -248,9 +248,14 @@ def tree_hash(path, runtime=False, allowed=_AUTO):
     real = os.path.realpath(base)
     if allowed is _AUTO:
         allowed = None
-        if is_under(real, CTX["skills"]):
-            flavor = os.path.relpath(real, CTX["skills"]).split(os.sep)[0]
-            if flavor != ".":
+        # Resolve both sides: comparing realpath(path) against an unresolved root
+        # (macOS /var -> /private/var, Windows 8.3 short names) yields a relpath
+        # like "../../../repo/skills/x", so the flavor came out as ".." and the
+        # identity set was empty.
+        skills_root = os.path.realpath(CTX["skills"])
+        if is_under(real, skills_root):
+            flavor = os.path.relpath(real, skills_root).split(os.sep)[0]
+            if flavor not in (".", "..") and os.sep not in flavor:
                 allowed = content_rels(flavor)
     for dp, dn, fn in os.walk(base):
         dn[:] = sorted(d for d in dn if d not in SKIP_DIRS
@@ -1405,6 +1410,22 @@ def cmd_selftest(args):
             "SKILL.md" in (_content_rels(CTX["repo"], "same") or set()))
         chk("non-git dir falls back to full-tree scope",
             _content_rels(os.path.join(tmp, "plain"), "same") is None)
+
+        # A root reached through a junction/symlink (macOS /var, Windows RUNNER~1)
+        # must still resolve to the right flavor instead of "..".
+        alias_parent = os.path.join(tmp, "alias-root")
+        os.makedirs(alias_parent)
+        make_junction(os.path.join(alias_parent, "repo"), CTX["repo"])
+        alias_skills = os.path.join(alias_parent, "repo", "skills")
+        saved_skills = CTX["skills"]
+        CTX["skills"] = alias_skills
+        try:
+            alias_hash = tree_hash(os.path.join(alias_skills, "same"))
+        finally:
+            CTX["skills"] = saved_skills
+        chk("identity resolves a symlinked root",
+            alias_hash == tree_hash(os.path.join(saved_skills, "same")))
+        remove_junction(os.path.join(alias_parent, "repo"))
 
         # An unregistered directory under an existing manifest is not absorbed in
         # bulk (a marketplace skill copied in would fork platform content).
