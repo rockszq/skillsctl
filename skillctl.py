@@ -1855,6 +1855,21 @@ def cmd_selftest(args):
         chk("init writes portable tools config",
             bool(init_cfg) and all(v.startswith("~/") for v in init_cfg.values()))
 
+        # Adopting an unrelated tool must not downgrade a copy-mode entry to link.
+        cfg_data = json.loads(open(cfg_path, encoding="utf-8").read())
+        cfg_data["copytool"] = {"path": "~/copy-tool", "mode": "copy"}
+        with open(cfg_path, "w", encoding="utf-8") as fh:
+            json.dump(cfg_data, fh, ensure_ascii=False, indent=2)
+        copy_root = os.path.join(tmp, "copy-tool")
+        os.makedirs(copy_root)
+        cmd_adopt(argparse.Namespace(tool="othertool", path=copy_root,
+                                     create=False, link=False))
+        cfg_after = json.loads(open(cfg_path, encoding="utf-8").read())
+        chk("adopt keeps copy-mode entry",
+            isinstance(cfg_after.get("copytool"), dict)
+            and cfg_after["copytool"].get("mode") == "copy"
+            and cfg_after["copytool"].get("path") == "~/copy-tool")
+
         saved_home = globals()["HOME"]
         saved_expanduser = os.path.expanduser
         saved_tools = dict(CTX["tools"])
@@ -1990,13 +2005,17 @@ def cmd_adopt(args):
             log("[ERROR] path does not exist: %s (add --create)" % root)
             return 1
         os.makedirs(root, exist_ok=True)
-    tools = load_tools(CTX["repo"])
-    tools[tool] = portable_tool_path(root)
+    # Rewrite tools.json entry by entry: a copy-mode tool ({"path", "mode"}) must
+    # keep its mode, otherwise adopting an unrelated tool silently downgrades it.
     path = os.path.join(CTX["repo"], "tools.json")
+    cfg = {k: (v["path"] if v["mode"] == "link" else {"path": v["path"], "mode": v["mode"]})
+           for k, v in (_load_tools_raw(path) or {}).items()}
+    cfg[tool] = portable_tool_path(root)
     with open(path, "w", encoding="utf-8") as fh:
-        json.dump(tools, fh, ensure_ascii=False, indent=2)
+        json.dump(cfg, fh, ensure_ascii=False, indent=2)
         fh.write("\n")
     CTX["tools"][tool] = root
+    CTX.setdefault("modes", {})[tool] = "link"
     global TOOL_ORDER
     TOOL_ORDER = tuple(CTX["tools"].keys())
     log("adopted %s -> %s" % (tool, root))
