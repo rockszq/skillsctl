@@ -41,5 +41,11 @@ DSH 还会以更低优先级扫描 `~/.agents/skills`。部署到 `~/.dsh/skills
 ## 当某个工具不跟随链接
 
 1. 跑 `python skillctl.py rollback` 还原原始目录。
-2. 只对那个工具改用复制模式：源留在仓库，复制到工具目录，再用 `verify` 检测漂移。
-3. 提 issue，附上工具名、版本与扫描器行为。
+2. 在 `tools.json` 里把该工具标成复制模式：
+
+   ```json
+   { "that-tool": { "path": "~/that-tool/skills", "mode": "copy" } }
+   ```
+
+3. 跑 `python skillctl.py link`——该工具拿到的是真实目录而不是链接；`verify` 之后校验这份副本的哈希，与仓库不一致时报 `copy-drift`（改完仓库再跑一次 `link` 重新部署）。
+4. 提 issue，附上工具名、版本与扫描器行为。

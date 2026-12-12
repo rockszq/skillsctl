@@ -54,6 +54,13 @@ DSH also scans `~/.agents/skills` at a lower priority. Deploying to
 ## When a tool does not follow links
 
 1. Run `python skillctl.py rollback` to restore the original directories.
-2. For that tool only, switch to copy mode: keep the source in the repo and copy
-   into the tool directory, then run `verify` to detect drift.
-3. Open an issue with the tool name, version and scanner behavior.
+2. Mark that tool copy-mode in `tools.json`:
+
+   ```json
+   { "that-tool": { "path": "~/that-tool/skills", "mode": "copy" } }
+   ```
+
+3. Run `python skillctl.py link` — the tool gets a real directory instead of a
+   link; `verify` then checks that copy's hash and reports `copy-drift` once it
+   stops matching the repo (edit the repo, rerun `link` to redeploy).
+4. Open an issue with the tool name, version and scanner behavior.

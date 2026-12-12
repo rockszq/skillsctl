@@ -49,13 +49,18 @@ python skillctl.py diff NAME  # the actual difference
 ## 3. Migrate existing skills
 
 ```bash
-python skillctl.py import
+python skillctl.py import      # first run, or with --force to absorb directories
 python skillctl.py status
 python skillctl.py diff NAME
 python skillctl.py unify NAME --to <flavor>   # only after reading the diff
 python skillctl.py prune                      # list orphan flavors
 python skillctl.py prune --apply              # remove them
 ```
+
+`import` never copies a directory you recorded with `exclude`, and under an
+existing manifest it refuses unregistered directories: list them, then decide
+between `add` (yours), `exclude` (marketplace/external) and `import --force`
+(absorb all of them).
 
 ## 4. Daily maintenance
 

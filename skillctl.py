@@ -21,7 +21,8 @@ flavor 允许同名 skill 保存多个内容版本，manifest 记录“哪个工
 因此集中化不会强迫立刻统一内容。
 
 用法：
-  python skillctl.py import              扫描三地建 flavor 与 manifest（不改原目录）
+  python skillctl.py import [--force]   扫描工具目录建 flavor 与 manifest（不改原目录；
+                                        既有 manifest 下只吸收已登记条目，除非 --force）
   python skillctl.py add NAME --from DIR 在仓内新增 skill（默认三工具全部链接）
   python skillctl.py add NAME --empty    生成骨架 SKILL.md 再自行填写
   python skillctl.py exclude NAME --tool T --reason R
@@ -68,16 +69,53 @@ def load_tools(repo):
     path = os.path.join(repo, "tools.json")
     if not os.path.isfile(path):
         return dict(DEFAULT_TOOLS)
+    data = _load_tools_raw(path)
+    tools = {k: os.path.expanduser(v["path"]) for k, v in data.items()}
+    return tools or dict(DEFAULT_TOOLS)
+
+
+def _load_tools_raw(path):
+    """Parse tools.json into {tool: {"path": str, "mode": "link"|"copy"}}.
+
+    Two accepted shapes: a plain string path (link mode) or an object with
+    `path` and optional `mode`. Parse failures are reported instead of silently
+    falling back to the default tool table: a typo would otherwise make `verify`
+    inspect directories that are not the configured ones.
+    """
     try:
         with open(path, "r", encoding="utf-8") as fh:
-            data = json.load(fh)
-    except (OSError, ValueError):
-        return dict(DEFAULT_TOOLS)
-    if not isinstance(data, dict):
-        return dict(DEFAULT_TOOLS)
-    tools = {k: os.path.expanduser(v) for k, v in data.items()
-             if isinstance(k, str) and isinstance(v, str)}
-    return tools or dict(DEFAULT_TOOLS)
+            raw = json.load(fh)
+    except (OSError, ValueError) as exc:
+        print(f"warn: {path} is not readable JSON ({exc}); using default tool table",
+              file=sys.stderr)
+        return {}
+    if not isinstance(raw, dict):
+        print(f"warn: {path} is not an object; using default tool table", file=sys.stderr)
+        return {}
+    out = {}
+    for key, value in raw.items():
+        if not isinstance(key, str):
+            continue
+        if isinstance(value, str):
+            out[key] = {"path": value, "mode": "link"}
+        elif isinstance(value, dict) and isinstance(value.get("path"), str):
+            mode = value.get("mode", "link")
+            if mode not in ("link", "copy"):
+                print(f"warn: {path}: {key}.mode={mode!r} is not link/copy; using link",
+                      file=sys.stderr)
+                mode = "link"
+            out[key] = {"path": value["path"], "mode": mode}
+    if not out:
+        print(f"warn: {path} has no usable entry; using default tool table", file=sys.stderr)
+    return out
+
+
+def load_tool_modes(repo):
+    """Deployment mode per tool: link (junction/symlink) or copy (real dirs)."""
+    path = os.path.join(repo, "tools.json")
+    if not os.path.isfile(path):
+        return {}
+    return {k: v["mode"] for k, v in _load_tools_raw(path).items()}
 
 
 CTX = {
@@ -86,8 +124,16 @@ CTX = {
     "manifest": os.path.join(REPO, "manifest.json"),
     "backup": os.path.join(HOME, ".skills-backup"),
     "tools": load_tools(REPO),
+    "modes": load_tool_modes(REPO),
 }
 TOOL_ORDER = tuple(CTX["tools"].keys())
+
+
+def tool_mode(tool):
+    """Deployment mode for one tool; default link (junction on Windows, symlink elsewhere)."""
+    return CTX.get("modes", {}).get(tool, "link")
+
+
 SKIP_DIRS = {".git", "node_modules", "__pycache__", ".pytest_cache", ".venv", ".codegraph"}
 SKIP_FILES = {".DS_Store", "Thumbs.db"}
 RUNTIME_DIRS = {"history", "reviews"}
@@ -147,35 +193,65 @@ def _is_junk(name, is_dir):
     return False
 
 
-@lru_cache(maxsize=None)
-def _tracked_rels(repo, flavor):
-    """git 会分发的相对路径集合；非 git 仓返回 None（selftest 用全目录口径）。"""
-    prefix = "skills/" + flavor + "/"
-    r = subprocess.run(
-        ["git", "-C", repo, "-c", "core.quotepath=false",
-         "ls-files", "-z", "--", "skills/" + flavor],
-        capture_output=True)
-    if r.returncode != 0:
+def committable_files(repo):
+    """Files git would distribute (relative to the repo root): tracked + untracked-not-ignored.
+
+    This is the single definition of content identity, shared with `check-secrets`.
+    None means "the rule does not apply": not a repo root (e.g. the selftest temp
+    dir), git missing, or a broken index. Callers then fall back to the full-tree walk.
+    """
+    try:
+        top = subprocess.run(["git", "-C", repo, "rev-parse", "--show-toplevel"],
+                             capture_output=True, timeout=60)
+        if top.returncode != 0:
+            return None
+        root = top.stdout.decode("utf-8", "replace").strip()
+        if not root or norm(root) != norm(repo):
+            return None
+        out = subprocess.run(
+            ["git", "-C", repo, "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
+            capture_output=True, timeout=120)
+    except (OSError, subprocess.SubprocessError):
         return None
-    return {p[len(prefix):] for p in r.stdout.decode("utf-8").split("\0")
-            if p.startswith(prefix)}
+    if out.returncode != 0:
+        return None
+    return [x for x in out.stdout.decode("utf-8", "replace").split("\0") if x]
 
 
-def tracked_rels(flavor):
-    return _tracked_rels(CTX["repo"], flavor)
+@lru_cache(maxsize=None)
+def _content_rels(repo, flavor):
+    """Content identity of one flavor (relative paths); None when the rule does not apply."""
+    prefix = "skills/" + flavor + "/"
+    files = committable_files(repo)
+    if files is None:
+        return None
+    return {p[len(prefix):] for p in files if p.startswith(prefix)}
 
 
-def tree_hash(path, runtime=False):
-    """对目录内容求 sha256。口径 = git 会分发的文件；本机被 ignore 的
-    运行期数据不进内容身份，否则干净克隆后 verify 必报 hash-mismatch。"""
+def content_rels(flavor):
+    return _content_rels(CTX["repo"], flavor)
+
+
+_AUTO = object()
+
+
+def tree_hash(path, runtime=False, allowed=_AUTO):
+    """sha256 over the directory content.
+
+    Default scope = the files git would distribute (tracked + untracked-not-ignored),
+    so runtime data that stays out of git never enters content identity and a clean
+    clone still verifies. `allowed=None` forces the full-tree scope (external dirs,
+    copy-fidelity checks).
+    """
     h = hashlib.sha256()
     base = os.path.abspath(path)
     real = os.path.realpath(base)
-    allowed = None
-    if is_under(real, CTX["skills"]):
-        flavor = os.path.relpath(real, CTX["skills"]).split(os.sep)[0]
-        if flavor != ".":
-            allowed = tracked_rels(flavor)
+    if allowed is _AUTO:
+        allowed = None
+        if is_under(real, CTX["skills"]):
+            flavor = os.path.relpath(real, CTX["skills"]).split(os.sep)[0]
+            if flavor != ".":
+                allowed = content_rels(flavor)
     for dp, dn, fn in os.walk(base):
         dn[:] = sorted(d for d in dn if d not in SKIP_DIRS
                        and not _is_junk(d, True)
@@ -217,6 +293,7 @@ def count_files(path):
 
 
 NAME_RE = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
+FLAVOR_RE = re.compile(r"^[a-z0-9][a-z0-9_-]*$")
 REF_RE = re.compile(r"`([A-Za-z0-9_./-]+\.(?:py|sh|js|json|md|ya?ml|txt))`")
 REF_DIRS = ("scripts/", "references/", "assets/", "templates/", "knowledge/")
 
@@ -389,23 +466,37 @@ def merge_runtime(src, dst, tool):
 
 
 def make_junction(link, target):
+    """Create the deployment link: a directory junction on Windows, a symlink elsewhere."""
     if os.path.lexists(link):
         raise OSError(f"link path exists: {link}")
     os.makedirs(os.path.dirname(link), exist_ok=True)
-    r = subprocess.run(
-        f'cmd /c mklink /J "{link}" "{target}"',
-        shell=True, capture_output=True,
-    )
-    if r.returncode != 0 or not os.path.isdir(link):
-        out = (r.stdout + r.stderr).decode("mbcs", errors="replace").strip()
-        raise OSError(f"mklink failed for {link}: {out}")
+    if os.name == "nt":
+        # Argument list, not a shell string: a path containing & or a quote must
+        # not be re-parsed by cmd. abspath() also turns forward slashes into
+        # backslashes, otherwise mklink reads C:/x as an invalid switch.
+        link_abs, target_abs = os.path.abspath(link), os.path.abspath(target)
+        r = subprocess.run(["cmd", "/c", "mklink", "/J", link_abs, target_abs],
+                           capture_output=True)
+        if r.returncode != 0 or not os.path.isdir(link):
+            out = (r.stdout + r.stderr).decode("mbcs", errors="replace").strip()
+            raise OSError(f"mklink failed for {link}: {out}")
+        return
+    try:
+        os.symlink(os.path.abspath(target), link, target_is_directory=True)
+    except OSError as exc:
+        raise OSError(f"symlink failed for {link}: {exc}")
+    if not os.path.isdir(link):
+        raise OSError(f"symlink did not resolve to a directory: {link}")
 
 
 def remove_junction(path):
-    """只删除链接本身；调用方必须先确认它是链接且目标在仓内。"""
+    """Remove the link itself; callers must have checked it points into the repo."""
     if not is_linklike(path):
         raise OSError(f"refusing to remove non-link: {path}")
-    os.rmdir(path)
+    if os.name == "nt":
+        os.rmdir(path)      # a junction is a directory reparse point
+    else:
+        os.unlink(path)     # a POSIX symlink is not a directory: rmdir raises ENOTDIR
 
 
 # ---------------------------------------------------------------- manifest
@@ -454,6 +545,10 @@ def cmd_add(args):
     if not NAME_RE.match(name):
         raise SystemExit("skill 名只能是小写字母/数字/连字符")
     flavor = args.flavor or name
+    if not FLAVOR_RE.match(flavor):
+        # --flavor is user input joined onto skills/: separators and .. would
+        # write outside the repository.
+        raise SystemExit(f"flavor 名只能是小写字母/数字/下划线/连字符: {flavor!r}")
     dst = os.path.join(CTX["skills"], flavor)
     if os.path.isdir(dst):
         raise SystemExit(f"flavor 目录已存在: {dst}")
@@ -515,23 +610,67 @@ def scan_tool(tool):
 
 
 def cmd_import(args):
+    prior = load_manifest(required=False) or {}
+    copy_tools = {t for t in TOOL_ORDER if tool_mode(t) == "copy"}
     m = {"schema": 1, "generated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
          "skills": {}, "excluded": []}
     live = {t: scan_tool(t) for t in TOOL_ORDER}
+    for tool in TOOL_ORDER:
+        if not os.path.isdir(CTX["tools"][tool]):
+            log(f"  warn {tool}: skills directory missing ({CTX['tools'][tool]}); "
+                f"targets for it are not rebuilt")
+    # `exclude` is a human decision (marketplace-managed, externally provided), not
+    # a derivable state: rebuilding the manifest must keep it, otherwise those
+    # directories get copied into the repo, i.e. fork platform content.
+    carried = {(e["tool"], e["name"]): e for e in prior.get("excluded", [])
+               if e.get("tool") in live and e.get("name") in live.get(e.get("tool"), {})}
+    # A copy-mode tool directory is a deployment artifact, not a source: keep the
+    # recorded targets instead of re-scanning it.
+    kept_targets = {}
+    for name, ent in prior.get("skills", {}).items():
+        for tool in copy_tools & set(ent.get("targets", {})):
+            kept_targets.setdefault(name, {})[tool] = ent["targets"][tool]
     names = sorted(set().union(*[set(v) for v in live.values()]))
+    # Never absorb unregistered directories in bulk under an existing manifest:
+    # a marketplace skill copied into the repo is a fork of platform content.
+    if prior.get("skills"):
+        newcomers = []
+        for name in names:
+            if name in prior["skills"] or name.startswith(EXCLUDE_PREFIX):
+                continue
+            for tool in TOOL_ORDER:
+                if tool in copy_tools:
+                    continue
+                rec = live[tool].get(name)
+                if (rec and rec["skill"] and not rec["link"]
+                        and (tool, name) not in carried):
+                    newcomers.append(name)
+                    break
+        if newcomers and not getattr(args, "force", False):
+            log(f"import: {len(newcomers)} unregistered director(ies): "
+                + ", ".join(newcomers[:8]) + ("…" if len(newcomers) > 8 else ""))
+            log("  · yours, to be managed here: python skillctl.py add <name> --from <dir>")
+            log("  · marketplace/external: python skillctl.py exclude <name> --tool T --reason R")
+            log("  · sure about all of them: import --force")
+            raise SystemExit("refused: not absorbing unregistered directories in bulk")
     fresh = 0
     for name in names:
         found = []
         for tool in TOOL_ORDER:
+            if tool in copy_tools:
+                continue
             rec = live[tool].get(name)
             if not rec:
+                continue
+            if (tool, name) in carried:
                 continue
             if name.startswith(EXCLUDE_PREFIX):
                 m["excluded"].append({"tool": tool, "name": name, "reason": "backup-or-non-skill"})
                 continue
             if rec["link"]:
                 if is_under(rec["real"], CTX["skills"]):
-                    # 已由本仓托管：按链接实际内容重建条目，保证重复 import 幂等
+                    # already managed by this repo: rebuild from the link target so
+                    # a repeated import stays idempotent
                     found.append((tool, tree_hash(rec["real"]), rec["real"]))
                     continue
                 m["excluded"].append({"tool": tool, "name": name, "reason": "external-link"})
@@ -554,7 +693,8 @@ def cmd_import(args):
             else:
                 flavor = f"{name}__{members[0][0]}"
             dst = os.path.join(CTX["skills"], flavor)
-            if not os.path.isdir(dst):
+            created = not os.path.isdir(dst)
+            if created:
                 copy_skill(members[0][1], dst)
                 fresh += 1
             for tool, src in members:
@@ -562,15 +702,41 @@ def cmd_import(args):
                     merge_runtime(src, dst, tool)
             copied = tree_hash(dst)
             if copied != h:
-                raise SystemExit(f"copy mismatch for {flavor}: {copied} != {h}")
-            flavors[flavor] = {"hash": h, "files": count_files(dst)}
+                # A source outside the repo is hashed over the whole tree, which
+                # includes git-ignored files (.env, data/); the destination uses
+                # content identity. Different scopes are not a failed copy.
+                raw = tree_hash(dst, allowed=None)
+                if raw != h:
+                    hint = ("flavor directory already exists with different content; "
+                            "compare it or use --flavor for a separate version"
+                            if not created else
+                            "copy was not faithful; check source readability and permissions")
+                    raise SystemExit(f"copy mismatch for {flavor}: {raw} != {h} ({hint})")
+                log(f"  note {flavor}: git-ignored files stay out of content identity "
+                    f"(the copy itself is faithful)")
+            flavors[flavor] = {"hash": copied, "files": count_files(dst)}
             for tool, _ in members:
                 targets[tool] = flavor
         m["skills"][name] = {"flavors": flavors, "targets": targets}
 
+    for name, tg in kept_targets.items():
+        ent = m["skills"].get(name)
+        if ent is None:
+            continue
+        for tool, flavor in tg.items():
+            if flavor in ent["flavors"]:
+                ent["targets"][tool] = flavor
+
+    order = {t: i for i, t in enumerate(TOOL_ORDER)}
+    merged = {(e["tool"], e["name"]): e for e in m["excluded"]}
+    for key, entry in carried.items():
+        merged.setdefault(key, entry)
+    m["excluded"] = [merged[k] for k in sorted(merged, key=lambda k: (order.get(k[0], 99), k[1]))]
+
     save_manifest(m)
     log(f"import: {len(m['skills'])} skills, {sum(len(v['flavors']) for v in m['skills'].values())} flavors, "
-        f"{fresh} new dirs, {len(m['excluded'])} excluded")
+        f"{fresh} new dirs, {len(m['excluded'])} excluded"
+        + (f" ({len(carried)} kept exclude registration(s))" if carried else ""))
     for e in m["excluded"]:
         log(f"  - {e['tool']}/{e['name']}: {e['reason']}")
 
@@ -622,12 +788,57 @@ def cmd_refresh(args):
 
 # ---------------------------------------------------------------- link
 
+def _identity_hash(path, flavor):
+    """Hash a directory against one flavor's content identity (full tree if unknown)."""
+    scoped = content_rels(flavor)
+    return tree_hash(path, allowed=scoped) if scoped is not None else tree_hash(path)
+
+
+def _same_identity(path, flavor, target, want):
+    """Does an external directory match the flavor's content identity?
+
+    Files that both sides keep git-ignored (.env, data/) are not a difference; the
+    backup holds them. A different file count means one side has extra content, and
+    that is still refused.
+    """
+    return _identity_hash(path, flavor) == want and count_files(path) == count_files(target)
+
+
+def _backup_existing(ts, tool, name, link):
+    bak = os.path.join(CTX["backup"], ts, tool, name)
+    os.makedirs(os.path.dirname(bak), exist_ok=True)
+    if os.path.exists(bak):
+        raise RuntimeError(f"backup path exists: {bak}")
+    shutil.move(link, bak)
+    return bak
+
+
 def _link_one(ts, tool, name, ent, flavor, dry_run):
     root = CTX["tools"][tool]
     link = os.path.join(root, name)
     target = os.path.join(CTX["skills"], flavor)
+    copy_mode = tool_mode(tool) == "copy"
     if not os.path.isdir(target):
         raise RuntimeError(f"missing flavor dir: {target}")
+    want = ent["flavors"][flavor]["hash"]
+    if copy_mode:
+        # copy mode: a real directory the tool reads directly, drift reported by verify
+        if not os.path.lexists(link):
+            if dry_run:
+                return "plan"
+            copy_skill(target, link)
+            if not os.path.isdir(link):
+                raise RuntimeError(f"copy deployment failed: {link}")
+            return "linked"
+        if is_linklike(link):
+            raise RuntimeError(f"copy-mode tool has a link at {link}; untarget it first")
+        if _same_identity(link, flavor, target, want):
+            return "ok"
+        if dry_run:
+            return "plan"
+        _backup_existing(ts, tool, name, link)
+        copy_skill(target, link)
+        return "relinked"
     if not os.path.isdir(link):
         if dry_run:
             return "plan"
@@ -647,20 +858,16 @@ def _link_one(ts, tool, name, ent, flavor, dry_run):
         if not same_path(os.path.realpath(link), target):
             raise RuntimeError(f"link verification failed: {link}")
         return "relinked"
-    want = ent["flavors"][flavor]["hash"]
-    live = tree_hash(link)
-    if live != want:
-        raise RuntimeError(f"content differs from manifest ({live[:8]} != {want[:8]}); "
-                           f"review then rerun import")
+    if not _same_identity(link, flavor, target, want):
+        live = _identity_hash(link, flavor)
+        detail = (f"{live[:8]} != {want[:8]}" if live != want
+                  else f"{count_files(link)} vs {count_files(target)} files")
+        raise RuntimeError(f"content differs from manifest ({detail}); review then rerun import")
     if dry_run:
         return "plan"
-    bak = os.path.join(CTX["backup"], ts, tool, name)
-    os.makedirs(os.path.dirname(bak), exist_ok=True)
-    if os.path.exists(bak):
-        raise RuntimeError(f"backup path exists: {bak}")
-    shutil.move(link, bak)
+    bak = _backup_existing(ts, tool, name, link)
     try:
-        if tree_hash(bak) != want:
+        if not _same_identity(bak, flavor, target, want):
             raise RuntimeError("backup verification failed")
         make_junction(link, target)
         if not same_path(os.path.realpath(link), target):
@@ -773,13 +980,24 @@ def cmd_verify(args):
             if not os.path.lexists(link):
                 errors.append(f"missing: {tool}/{name}")
                 continue
+            want = ent["flavors"][flavor]["hash"]
+            if tool_mode(tool) == "copy":
+                # copy mode: a real directory; drift is the failure that matters
+                if is_linklike(link):
+                    errors.append(f"unexpected-link: {tool}/{name}"
+                                  f" (copy-mode tool; link it elsewhere)")
+                    continue
+                got = _identity_hash(link, flavor)
+                if got != want:
+                    errors.append(f"copy-drift: {tool}/{name} ({got[:8]} != {want[:8]})")
+                continue
             if not is_linklike(link):
-                errors.append(f"not-a-link: {tool}/{name}")
+                errors.append(f"not-a-link: {tool}/{name} "
+                              f"(link mode; set mode=copy in tools.json for this tool)")
                 continue
             if not same_path(os.path.realpath(link), target):
                 errors.append(f"wrong-target: {tool}/{name} -> {os.path.realpath(link)}")
                 continue
-            want = ent["flavors"][flavor]["hash"]
             got = tree_hash(link)
             if got != want:
                 errors.append(f"hash-mismatch: {tool}/{name} ({got[:8]} != {want[:8]})")
@@ -873,7 +1091,7 @@ def cmd_prune(args):
         log(f"prune: {len(orphans)} 个孤儿 flavor（dry-run；加 --apply 删除）")
         return 0
     repo = CTX["repo"]
-    is_git = os.path.isdir(os.path.join(repo, ".git"))
+    is_git = os.path.exists(os.path.join(repo, ".git"))
     removed, kept, gone = 0, [], []
     for name, flavor in orphans:
         d = os.path.join(CTX["skills"], flavor)
@@ -919,22 +1137,37 @@ def cmd_rollback(args):
     base = os.path.join(root, ts)
     if not os.path.isdir(base):
         raise SystemExit(f"unknown backup ts: {ts}")
-    restored = 0
+    restored, refused = 0, []
     for tool in sorted(os.listdir(base)):
         tdir = os.path.join(base, tool)
         if not os.path.isdir(tdir):
+            continue
+        if tool not in CTX["tools"]:
+            refused.append(f"{tool}: not in tools.json, whole directory skipped")
             continue
         for name in sorted(os.listdir(tdir)):
             src = os.path.join(tdir, name)
             dst = os.path.join(CTX["tools"][tool], name)
             if os.path.lexists(dst):
-                if not is_linklike(dst) or not is_under(os.path.realpath(dst), CTX["skills"]):
-                    raise SystemExit(f"refusing to overwrite non-managed dir: {dst}")
-                remove_junction(dst)
+                if is_linklike(dst) and not is_under(os.path.realpath(dst), CTX["skills"]):
+                    refused.append(f"{tool}/{name}: link points outside the repo, not replaced")
+                    continue
+                if not is_linklike(dst) and tool_mode(tool) != "copy":
+                    # Skipping beats aborting: an abort would leave a half-restored
+                    # tree on disk, which is harder to reason about than no change.
+                    refused.append(f"{tool}/{name}: real directory, not overwritten")
+                    continue
+                if is_linklike(dst):
+                    remove_junction(dst)
+                elif os.path.isdir(dst):
+                    shutil.rmtree(dst)
             shutil.move(src, dst)
             restored += 1
             log(f"  restore {tool}/{name}")
-    log(f"rollback {ts}: {restored} restored")
+    for r in refused:
+        log(f"  ! skipped {r}")
+    log(f"rollback {ts}: {restored} restored" + (f", {len(refused)} skipped" if refused else ""))
+    return 1 if refused else 0
 
 
 # ---------------------------------------------------------------- diff / report
@@ -1050,23 +1283,6 @@ SECRET_PATTERNS = [
 SCAN_SUFFIXES = (".md", ".py", ".json", ".yaml", ".yml", ".js", ".ts", ".sh", ".txt", ".env")
 
 
-def committable_files(repo):
-    """返回 git 会纳入版本控制的文件（相对路径）；非 git 仓或 git 不可用返回 None。
-
-    只扫会提交的文件：被 .gitignore 挡住的 .env 不该让 check-secrets 永远红；
-    而它一旦没被挡住，就必须被抓出来。
-    """
-    try:
-        out = subprocess.run(
-            ["git", "-C", repo, "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
-            capture_output=True, timeout=120)
-    except (OSError, subprocess.SubprocessError):
-        return None
-    if out.returncode != 0:
-        return None
-    return [x for x in out.stdout.decode("utf-8", "replace").split("\0") if x]
-
-
 def cmd_check_secrets(args):
     repo = CTX["repo"]
     files = committable_files(repo)
@@ -1128,8 +1344,31 @@ def cmd_selftest(args):
             "manifest": os.path.join(tmp, "repo", "manifest.json"),
             "backup": os.path.join(tmp, "backup"),
             "tools": tools,
+            "modes": {},
         })
         os.makedirs(CTX["skills"])
+
+        def git(*argv):
+            return subprocess.run(["git", "-C", CTX["repo"], *argv], capture_output=True)
+
+        # Content identity is defined on top of git, so the fixture must be a real
+        # git work tree: otherwise `_content_rels` degrades to the full-tree scope
+        # and the untracked-flavor path is never covered (that blind spot is why
+        # `import` used to fail with a copy mismatch in a real checkout).
+        git("init", "-q")
+        chk("selftest repo is a git work tree",
+            git("rev-parse", "--is-inside-work-tree").stdout.strip() == b"true")
+        _write(os.path.join(CTX["repo"], ".gitignore"), ".env\nignored.txt\n")
+
+        # Backup timestamps must be explicit here: the default is per-second, so
+        # several link calls share one directory and a later one splits off, which
+        # makes `rollback` restore only part of the tree.
+        _ts = [0]
+
+        def next_ts():
+            _ts[0] += 1
+            return "st-%02d" % _ts[0]
+
         for t in TOOL_ORDER:
             os.makedirs(os.path.join(tools[t], "same"), exist_ok=True)
             _write(os.path.join(tools[t], "same", "SKILL.md"),
@@ -1151,12 +1390,95 @@ def cmd_selftest(args):
         chk("onlyq single target", m["skills"]["onlyq"]["targets"] == {t2: "onlyq"})
         chk("excluded backup", any(e["name"] == "_skip" for e in m["excluded"]))
 
-        cmd_link(argparse.Namespace(only=None, dry_run=False, ts=None))
+        cmd_link(argparse.Namespace(only=None, dry_run=False, ts=next_ts()))
         for t in TOOL_ORDER:
             chk(f"junction {t}/same", is_linklike(os.path.join(tools[t], "same")))
         chk("content readable", open(os.path.join(tools[t1], "same", "SKILL.md"), encoding="utf-8").read().endswith("body\n"))
         chk("variant kept", "oc" in open(os.path.join(tools[t1], "diff", "SKILL.md"), encoding="utf-8").read())
         chk("verify clean", cmd_verify(argparse.Namespace()) == 0)
+
+        # Content identity = the files git would distribute. Nothing here is
+        # git-added yet, so this also locks "untracked still counts" and "import
+        # must not fail just because a new flavor is not staged".
+        chk("git scope is active", _content_rels(CTX["repo"], "same") is not None)
+        chk("untracked files count as identity",
+            "SKILL.md" in (_content_rels(CTX["repo"], "same") or set()))
+        chk("non-git dir falls back to full-tree scope",
+            _content_rels(os.path.join(tmp, "plain"), "same") is None)
+
+        # An unregistered directory under an existing manifest is not absorbed in
+        # bulk (a marketplace skill copied in would fork platform content).
+        _write(os.path.join(tools[t0], "newbie", "SKILL.md"),
+               "---\nname: newbie\ndescription: untracked demo\n---\nbody\n")
+        try:
+            cmd_import(argparse.Namespace())
+            chk("import refuses unknown dirs", False)
+        except SystemExit:
+            chk("import refuses unknown dirs",
+                "newbie" not in load_manifest()["skills"]
+                and not os.path.isdir(os.path.join(CTX["skills"], "newbie")))
+        cmd_import(argparse.Namespace(force=True))
+        nb = load_manifest()["skills"].get("newbie")
+        chk("import accepts untracked flavor", nb is not None)
+        chk("import records real identity hash",
+            bool(nb) and nb["flavors"]["newbie"]["hash"] != hashlib.sha256(b"").hexdigest())
+        cmd_link(argparse.Namespace(only="newbie", dry_run=False, ts=next_ts()))
+        chk("untracked flavor links clean", cmd_verify(argparse.Namespace()) == 0)
+
+        # A skill carrying a git-ignored file: the copy is faithful, the file just
+        # stays out of content identity.
+        _write(os.path.join(tools[t1], "secretive", "SKILL.md"),
+               "---\nname: secretive\ndescription: env demo\n---\nbody\n")
+        _write(os.path.join(tools[t1], "secretive", ".env"), "DEMO_API_KEY=unused\n")
+        cmd_import(argparse.Namespace(force=True))
+        sec = load_manifest()["skills"].get("secretive")
+        chk("import tolerates gitignored file", sec is not None)
+        chk("gitignored file out of identity",
+            bool(sec) and tree_hash(os.path.join(CTX["skills"], "secretive"), allowed=None)
+            != sec["flavors"]["secretive"]["hash"])
+        cmd_link(argparse.Namespace(only="secretive", dry_run=False, ts=next_ts()))
+        chk("link tolerates gitignored file", cmd_verify(argparse.Namespace()) == 0)
+
+        # A human `exclude` registration survives an import rebuild.
+        market = os.path.join(tools[t2], "market-skill")
+        os.makedirs(market)
+        _write(os.path.join(market, "SKILL.md"),
+               "---\nname: market-skill\ndescription: market demo\n---\nx\n")
+        cmd_exclude(argparse.Namespace(tool=t2, name="market-skill", reason="marketplace-managed"))
+        cmd_import(argparse.Namespace(force=True))
+        chk("import keeps curated exclude",
+            any(e["name"] == "market-skill" and e["reason"] == "marketplace-managed"
+                for e in load_manifest()["excluded"]))
+        chk("import does not absorb excluded dir",
+            not os.path.isdir(os.path.join(CTX["skills"], "market-skill")))
+        shutil.rmtree(market)
+        cmd_import(argparse.Namespace(force=True))
+        chk("import drops stale exclude",
+            not any(e["name"] == "market-skill" for e in load_manifest()["excluded"]))
+
+        # Deployment paths may contain shell metacharacters.
+        odd_target = os.path.join(tmp, "odd & name target")
+        os.makedirs(odd_target)
+        _write(os.path.join(odd_target, "SKILL.md"), "x\n")
+        odd_link = os.path.join(tmp, "odd & name link")
+        make_junction(odd_link, odd_target)
+        chk("link handles & and spaces",
+            is_linklike(odd_link) and os.path.isfile(os.path.join(odd_link, "SKILL.md")))
+        remove_junction(odd_link)
+        # tools.json may hold forward slashes; os.path.join then mixes separators
+        # and mklink reads the leading "/" as a switch unless the path is normalised.
+        fwd_target = os.path.join(tmp, "fwd target")
+        os.makedirs(fwd_target)
+        _write(os.path.join(fwd_target, "SKILL.md"), "x\n")
+        mixed_link = os.path.join(tmp.replace(os.sep, "/"), "mixedlink")
+        try:
+            make_junction(mixed_link, fwd_target.replace(os.sep, "/"))
+            mixed_ok = is_linklike(mixed_link)
+        except OSError:
+            mixed_ok = False
+        chk("link normalises forward-slash paths", mixed_ok)
+        if os.path.lexists(mixed_link):
+            remove_junction(mixed_link)
 
         # Scoped verify: a single-tool gate ignores drift outside the selected tool.
         missing_link = os.path.join(tools[t0], "same")
@@ -1165,7 +1487,7 @@ def cmd_selftest(args):
             cmd_verify(argparse.Namespace(tool=[t2])) == 0)
         chk("full verify still detects missing link",
             cmd_verify(argparse.Namespace()) == 1)
-        cmd_link(argparse.Namespace(only="same", dry_run=False, ts=None))
+        cmd_link(argparse.Namespace(only="same", dry_run=False, ts=next_ts()))
         unmanaged = os.path.join(tools["dsh"], "scoped-unmanaged")
         os.makedirs(unmanaged)
         _write(os.path.join(unmanaged, "SKILL.md"),
@@ -1190,11 +1512,61 @@ def cmd_selftest(args):
         _write(os.path.join(j, "SKILL.md"), "---\nname: same\ndescription: same demo\n---\ntampered\n")
         chk("verify detects drift", cmd_verify(argparse.Namespace()) == 1)
         shutil.rmtree(j)
-        cmd_link(argparse.Namespace(only=None, dry_run=False, ts=None))
+        cmd_link(argparse.Namespace(only=None, dry_run=False, ts=next_ts()))
         chk("relink restores", cmd_verify(argparse.Namespace()) == 0)
 
         cmd_refresh(argparse.Namespace())
         chk("refresh no-op", cmd_verify(argparse.Namespace()) == 0)
+
+        # A new untracked, non-ignored file changes identity: verify must catch it.
+        _write(os.path.join(CTX["skills"], "same", "extra.md"), "note\n")
+        _content_rels.cache_clear()
+        chk("verify catches new identity file", cmd_verify(argparse.Namespace()) == 1)
+        os.remove(os.path.join(CTX["skills"], "same", "extra.md"))
+        _content_rels.cache_clear()
+        chk("verify clean after extra file removed", cmd_verify(argparse.Namespace()) == 0)
+
+        # A git-ignored file does not: a stray .env must not force a refresh.
+        _write(os.path.join(CTX["skills"], "same", ".env"), "DEMO_API_KEY=unused\n")
+        _content_rels.cache_clear()
+        chk("gitignored file keeps identity stable", cmd_verify(argparse.Namespace()) == 0)
+        os.remove(os.path.join(CTX["skills"], "same", ".env"))
+        _content_rels.cache_clear()
+        chk("identity stable after gitignored file removed", cmd_verify(argparse.Namespace()) == 0)
+
+        # copy mode: deploy a real directory and report drift, not a link error.
+        CTX["modes"][t0] = "copy"
+        md_c = load_manifest()
+        parked = {nm: e["targets"].pop(t0, None) for nm, e in md_c["skills"].items()}
+        _write(os.path.join(CTX["skills"], "copysk", "SKILL.md"),
+               "---\nname: copysk\ndescription: copy demo\n---\nbody\n")
+        _content_rels.cache_clear()
+        md_c["skills"]["copysk"] = {
+            "flavors": {"copysk": {
+                "hash": tree_hash(os.path.join(CTX["skills"], "copysk")),
+                "files": count_files(os.path.join(CTX["skills"], "copysk"))}},
+            "targets": {t0: "copysk"}}
+        save_manifest(md_c)
+        cmd_link(argparse.Namespace(only="copysk", dry_run=False, ts=next_ts()))
+        copy_path = os.path.join(tools[t0], "copysk")
+        chk("copy mode deploys a real dir",
+            os.path.isdir(copy_path) and not is_linklike(copy_path))
+        chk("copy mode verifies clean", cmd_verify(argparse.Namespace()) == 0)
+        _write(os.path.join(copy_path, "SKILL.md"),
+               "---\nname: copysk\ndescription: copy demo\n---\ntampered\n")
+        rc, out = verify_out()
+        chk("copy mode detects drift", rc == 1 and "copy-drift" in out)
+        cmd_link(argparse.Namespace(only="copysk", dry_run=False, ts=next_ts()))
+        chk("copy mode redeploys", cmd_verify(argparse.Namespace()) == 0)
+        shutil.rmtree(copy_path, ignore_errors=True)
+        md_r = load_manifest()
+        del md_r["skills"]["copysk"]
+        for nm, fl in parked.items():
+            if fl:
+                md_r["skills"][nm]["targets"][t0] = fl
+        save_manifest(md_r)
+        shutil.rmtree(os.path.join(CTX["skills"], "copysk"), ignore_errors=True)
+        CTX["modes"].pop(t0, None)
 
         # generated_at 必须随每次写 manifest 更新，否则它会静默过期
         before = load_manifest().get("generated_at")
@@ -1273,6 +1645,12 @@ def cmd_selftest(args):
                 globals()["log"] = orig_log
             return "\n".join(buf)
 
+        # prune refuses to delete a flavor with no git history, so the fixture
+        # needs one real commit (explicit identity, signing off, no global config).
+        git("add", "-A")
+        base_commit = git("-c", "user.name=selftest", "-c", "user.email=selftest@local",
+                          "-c", "commit.gpgsign=false", "commit", "-qm", "fixture")
+        chk("selftest baseline commit created", base_commit.returncode == 0)
         ptxt = prune_out(False)
         chk("prune dry-run lists orphan", "orphan__opencode" in ptxt)
         chk("prune dry-run keeps dir", os.path.isdir(o2))
@@ -1362,6 +1740,18 @@ def cmd_selftest(args):
             chk("add rejects bad slug", False)
         except SystemExit:
             chk("add rejects bad slug", True)
+        # --flavor is joined onto skills/: separators and .. would write outside it.
+        evil_src = os.path.join(tmp, "src", "evil-src")
+        _write(os.path.join(evil_src, "SKILL.md"),
+               "---\nname: evil\ndescription: d\n---\nbody\n")
+        try:
+            cmd_add(argparse.Namespace(name="evil", source=evil_src, empty=False,
+                                       flavor="../../evil", tools=t2, no_link=True))
+            chk("add rejects flavor traversal", False)
+        except SystemExit:
+            chk("add rejects flavor traversal",
+                not os.path.isdir(os.path.join(tmp, "evil"))
+                and "evil" not in load_manifest()["skills"])
 
         # dsh-name-grammar：只对 targets.dsh 指向的 flavor 告警——DSH 看不见的
         # 技能（如 WorkBuddy 专属的下划线名）语法无关，永久 warning 会打破 0/0 口径
@@ -1373,7 +1763,7 @@ def cmd_selftest(args):
             "flavors": {"under_score": {"hash": tree_hash(wk), "files": count_files(wk)}},
             "targets": {"workbuddy": "under_score"}}
         save_manifest(mu)
-        cmd_link(argparse.Namespace(only="under_score", ts=None, dry_run=False))
+        cmd_link(argparse.Namespace(only="under_score", ts=next_ts(), dry_run=False))
         rc, out = verify_out()
         chk("verify silent for non-kebab without dsh target", "dsh-name-grammar" not in out)
         # 真给 DSH 部署时（绕过 link 政策手工建链），verify 必须兜住
@@ -1394,7 +1784,7 @@ def cmd_selftest(args):
             dsh_rc == 0 and "dsh-name-grammar: under_score" in dsh_out)
         # link 是部署闸门：非 kebab 名不准上 dsh（cmd_add 拦 add，link 拦部署）
         chk("link refuses dsh target for non-kebab",
-            cmd_link(argparse.Namespace(only="under_score", ts=None, dry_run=False)) == 1)
+            cmd_link(argparse.Namespace(only="under_score", ts=next_ts(), dry_run=False)) == 1)
         mu = load_manifest()
         del mu["skills"]["under_score"]
         save_manifest(mu)
@@ -1413,13 +1803,36 @@ def cmd_selftest(args):
         cmd_refresh(argparse.Namespace())
         chk("verify detects missing SKILL.md", cmd_verify(argparse.Namespace()) == 1)
 
-        cmd_rollback(argparse.Namespace(ts=None))
+        cmd_rollback(argparse.Namespace(ts="st-01"))
         for t in TOOL_ORDER:
             p = os.path.join(tools[t], "same")
             chk(f"rollback real dir {t}", os.path.isdir(p) and not is_linklike(p))
             chk(f"rollback content {t}", open(os.path.join(p, "SKILL.md"), encoding="utf-8").read().endswith("body\n"))
         chk("rollback diff wb", open(os.path.join(tools[t0], "diff", "SKILL.md"), encoding="utf-8").read().endswith("wb\n"))
         chk("rollback diff oc", open(os.path.join(tools[t1], "diff", "SKILL.md"), encoding="utf-8").read().endswith("oc\n"))
+
+        # rollback must skip a real directory and keep going: an abort would leave
+        # a half-restored tree on disk.
+        rb_ts = "st-zz"
+        rb_dir = os.path.join(CTX["backup"], rb_ts, t0)
+        for nm in ("same", "restore-only"):
+            _write(os.path.join(rb_dir, nm, "SKILL.md"),
+                   f"---\nname: {nm}\ndescription: d\n---\nr\n")
+        real_dir = os.path.join(tools[t0], "same")
+        if os.path.lexists(real_dir) and is_linklike(real_dir):
+            remove_junction(real_dir)
+        os.makedirs(real_dir, exist_ok=True)
+        try:
+            rb_rc = cmd_rollback(argparse.Namespace(ts=rb_ts))
+            rb_aborted = False
+        except SystemExit:
+            rb_rc, rb_aborted = 1, True
+        chk("rollback skips real dir and keeps going",
+            not rb_aborted and rb_rc == 1 and os.path.isdir(real_dir)
+            and not is_linklike(real_dir)
+            and os.path.isdir(os.path.join(tools[t0], "restore-only")))
+        shutil.rmtree(os.path.join(tools[t0], "restore-only"), ignore_errors=True)
+        shutil.rmtree(os.path.join(CTX["backup"], rb_ts), ignore_errors=True)
         # check-secrets：.env 的无引号写法要认得（现代 key 含 -/_，旧正则漏判）
         probe = os.path.join(CTX["repo"], "probe_cred.env")
         _write(probe, "DEMO_API_KEY=sk-proj-" + "A" * 30 + "\n")
@@ -1599,7 +2012,10 @@ def main():
     ap = argparse.ArgumentParser(prog="skillctl")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
-    sub.add_parser("import").set_defaults(fn=cmd_import)
+    p_import = sub.add_parser("import")
+    p_import.add_argument("--force", action="store_true",
+                          help="also absorb unregistered directories under an existing manifest")
+    p_import.set_defaults(fn=cmd_import)
 
     p_add = sub.add_parser("add")
     p_add.add_argument("name")

@@ -52,7 +52,15 @@ python skillctl.py verify    # 期望 0 error / 0 warning
 }
 ```
 
-增减工具直接改这个文件；`init` 会按上面的默认值生成。仓库位置默认 `~/.skills-src`，可用环境变量 `SKILLSCTL_REPO=/path/to/repo` 覆盖。
+增减工具直接改这个文件；`init` 会按上面的默认值生成。跟随不了链接的工具可以写成对象：
+
+```json
+{ "archived-tool": { "path": "~/archived-tool/skills", "mode": "copy" } }
+```
+
+`mode` 默认 `link`（Windows 用目录联接，其他平台用符号链接）；`copy` 改为部署真实目录，工具直接读它，`verify` 在它与仓库不一致时报 `copy-drift`。
+
+仓库位置默认 `~/.skills-src`，可用环境变量 `SKILLSCTL_REPO=/path/to/repo` 覆盖。
 
 ## 日常命令
 
@@ -67,7 +75,7 @@ python skillctl.py verify    # 期望 0 error / 0 warning
 | `add NAME --from DIR` | 把 skill 纳入仓库并建立链接 |
 | `add NAME --empty` | 生成骨架 `SKILL.md` 供填写 |
 | `link [--only NAME]` | 备份原目录并替换为链接 |
-| `import` | 把各工具现有 skill 复制进仓库（原目录不动） |
+| `import [--force]` | 把各工具现有 skill 复制进仓库（原目录不动）；既有 manifest 下拒绝批量吸收未登记目录，除非 `--force` |
 | `exclude NAME --tool T --reason R` | 登记一个已知但不受管的 skill |
 | `diff NAME` | 显示两个 flavor 的实际差异 |
 | `drift [--min-ratio R]` | 列出正文已分叉的多版本 flavor |
@@ -89,12 +97,14 @@ python skillctl.py verify && python skillctl.py selftest
 
 ## verify 的六层校验
 
-1. 每个工具目录条目都是链接，且指向仓库内部；
+1. 每个工具目录条目都是链接，且指向仓库内部（`mode: copy` 的工具则是内容一致的真实目录）；
 2. 内容哈希与 `manifest.json` 一致；
 3. 每个 flavor 都有 `SKILL.md`；
 4. frontmatter 的 `name` 合法且等于 skill 名；
 5. `SKILL.md` 引用的文件存在（或已登记为外部文件）；
 6. `SKILL.md` 使用 LF 行尾。
+
+第 2 层的哈希覆盖**git 会分发的文件**：已跟踪的，加上未被忽略的新文件。所以新文件不必先 `git add` 就计入，而 `.env`、`data/` 这类被 ignore 的文件永不进入内容身份——干净克隆后哈希一致。要让某个文件不参与身份，把它写进 `.gitignore`。
 
 ## 工具兼容性
 
@@ -111,7 +121,7 @@ python skillctl.py verify && python skillctl.py selftest
 
 ## 已知限制
 
-- junction 不能跨卷，也不能指向 UNC 路径。跑在 WSL 里的工具请改用复制模式。
+- junction 不能跨卷，也不能指向 UNC 路径。跟随不了链接的工具（WSL、无 `stat` 回落的扫描器）把该工具设成 `"mode": "copy"`：`verify` 会校验部署副本的哈希，不一致时报 `copy-drift`，不再要求它是链接。
 - git 不跟踪 junction，仓库里只存在真实目录。若工具升级时删掉了它的 skills 目录，`verify` 会报出来，`link` 可重建。
 - marketplace 托管的目录（例如 `~/.workbuddy/skills/superpowers/`）绝不能建链：marketplace 升级时会删除并重新解压。
 

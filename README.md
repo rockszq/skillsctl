@@ -59,8 +59,18 @@ as `~/...` by `init` and `adopt`, so the config stays portable.
 }
 ```
 
-Edit it to add or remove tools; `init` copies the defaults above. The repository
-location defaults to `~/.skills-src` and can be overridden with
+Edit it to add or remove tools; `init` copies the defaults above. A tool may also
+be an object when it cannot follow links:
+
+```json
+{ "archived-tool": { "path": "~/archived-tool/skills", "mode": "copy" } }
+```
+
+`mode` defaults to `link` (a directory junction on Windows, a symlink elsewhere).
+`copy` deploys a real directory instead — the tool reads it directly, and
+`verify` reports `copy-drift` when it stops matching the repo.
+
+The repository location defaults to `~/.skills-src` and can be overridden with
 `SKILLSCTL_REPO=/path/to/repo`.
 
 ## Daily commands
@@ -76,7 +86,7 @@ location defaults to `~/.skills-src` and can be overridden with
 | `add NAME --from DIR` | bring a skill into the repo and link it |
 | `add NAME --empty` | create a skeleton `SKILL.md` to fill in |
 | `link [--only NAME]` | back up originals and replace them with links |
-| `import` | copy existing per-tool skills into the repo (originals untouched) |
+| `import [--force]` | copy existing per-tool skills into the repo (originals untouched); under an existing manifest it refuses unregistered directories unless forced |
 | `exclude NAME --tool T --reason R` | record a known, unmanaged skill |
 | `diff NAME` | show the actual difference between two flavors |
 | `drift [--min-ratio R]` | list multi-version flavors whose bodies diverged |
@@ -102,12 +112,19 @@ itself broke". Both are gates, not hints.
 
 Six layers:
 
-1. every tool entry is a link that points inside the repo;
+1. every tool entry is a link that points inside the repo (or, for a `mode: copy`
+   tool, a real directory whose content matches);
 2. content hash matches `manifest.json`;
 3. every flavor has a `SKILL.md`;
 4. frontmatter `name` is valid and equals the skill name;
 5. files referenced by `SKILL.md` exist (or are registered as external);
 6. `SKILL.md` uses LF line endings.
+
+The hash in layer 2 covers **what git would distribute**: tracked files plus
+untracked ones that are not ignored. So a new file counts before you `git add`
+it, while `.env`, `data/` and other ignored files never enter the identity — a
+clean clone verifies the same hash. Put anything that must stay out of identity
+into `.gitignore`.
 
 ## Tool compatibility
 
@@ -126,8 +143,10 @@ Details and the exact scanner behavior are in
 
 ## Limits
 
-- Junctions do not cross volumes and do not point at UNC paths. On a tool that
-  runs inside WSL, use copy mode for that tool instead.
+- Junctions do not cross volumes and do not point at UNC paths. Set
+  `"mode": "copy"` for a tool that cannot follow a link (WSL, a scanner without
+  `stat` fallback): `verify` then checks the deployed copy's hash and reports
+  `copy-drift` instead of demanding a link.
 - Git does not track junctions; only real directories live in the repo. If a
   tool upgrade deletes its skills directory, `verify` reports it and `link`
   recreates it.

@@ -47,13 +47,15 @@ python skillctl.py diff NAME  # 具体差异
 ## 3. 迁移现有 skill
 
 ```bash
-python skillctl.py import
+python skillctl.py import      # 首次迁移；要整批吸收既有目录时加 --force
 python skillctl.py status
 python skillctl.py diff NAME
 python skillctl.py unify NAME --to <flavor>   # 读过 diff 之后再执行
 python skillctl.py prune                      # 列出孤儿 flavor
 python skillctl.py prune --apply              # 删除它们
 ```
+
+`import` 绝不复制你用 `exclude` 登记过的目录；既有 manifest 下它还会拒绝未登记目录：先看名单，再决定 `add`（归你所有）、`exclude`（市场安装/外部提供）还是 `import --force`（全部吸收）。
 
 ## 4. 日常维护
 
