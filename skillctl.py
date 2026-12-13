@@ -724,6 +724,22 @@ def cmd_import(args):
                 targets[tool] = flavor
         m["skills"][name] = {"flavors": flavors, "targets": targets}
 
+    # A registered skill with no deployment (empty targets) is a legitimate state:
+    # keep the registration as long as its flavor is still on disk, otherwise the
+    # rebuild silently drops it and status/prune/verify stop seeing it at all.
+    carried_undeployed = []
+    for name, ent in prior.get("skills", {}).items():
+        if name in m["skills"]:
+            continue
+        flavors = {}
+        for flavor in ent.get("flavors", {}):
+            d = os.path.join(CTX["skills"], flavor)
+            if os.path.isdir(d):
+                flavors[flavor] = {"hash": tree_hash(d), "files": count_files(d)}
+        if flavors:
+            m["skills"][name] = {"flavors": flavors, "targets": {}}
+            carried_undeployed.append(name)
+
     for name, tg in kept_targets.items():
         ent = m["skills"].get(name)
         if ent is None:
@@ -741,7 +757,9 @@ def cmd_import(args):
     save_manifest(m)
     log(f"import: {len(m['skills'])} skills, {sum(len(v['flavors']) for v in m['skills'].values())} flavors, "
         f"{fresh} new dirs, {len(m['excluded'])} excluded"
-        + (f" ({len(carried)} kept exclude registration(s))" if carried else ""))
+        + (f" ({len(carried)} kept exclude registration(s))" if carried else "")
+        + (f", {len(carried_undeployed)} undeployed registration(s) kept"
+           if carried_undeployed else ""))
     for e in m["excluded"]:
         log(f"  - {e['tool']}/{e['name']}: {e['reason']}")
 
@@ -1476,6 +1494,20 @@ def cmd_selftest(args):
         cmd_import(argparse.Namespace(force=True))
         chk("import drops stale exclude",
             not any(e["name"] == "market-skill" for e in load_manifest()["excluded"]))
+
+        # A registered flavor with no deployment must survive a rebuild.
+        zt_dir = os.path.join(CTX["skills"], "zero-target")
+        _write(os.path.join(zt_dir, "SKILL.md"),
+               "---\nname: zero-target\ndescription: d\n---\nbody\n")
+        mz = load_manifest()
+        mz["skills"]["zero-target"] = {
+            "flavors": {"zero-target": {"hash": tree_hash(zt_dir),
+                                        "files": count_files(zt_dir)}},
+            "targets": {}}
+        save_manifest(mz)
+        cmd_import(argparse.Namespace())
+        chk("import keeps undeployed registration",
+            load_manifest()["skills"].get("zero-target", {}).get("targets") == {})
 
         # Deployment paths may contain shell metacharacters.
         odd_target = os.path.join(tmp, "odd & name target")
