@@ -836,44 +836,75 @@ def _backup_existing(ts, tool, name, link):
     return bak
 
 
+def _discard(path):
+    """Remove a partial deployment left by a failed copy or a broken link."""
+    if is_linklike(path):
+        try:
+            remove_junction(path)
+        except OSError:
+            pass
+        return
+    if os.path.isdir(path):
+        shutil.rmtree(path, ignore_errors=True)
+
+
 def _link_one(ts, tool, name, ent, flavor, dry_run):
     root = CTX["tools"][tool]
     link = os.path.join(root, name)
     target = os.path.join(CTX["skills"], flavor)
-    copy_mode = tool_mode(tool) == "copy"
     if not os.path.isdir(target):
         raise RuntimeError(f"missing flavor dir: {target}")
     want = ent["flavors"][flavor]["hash"]
+    copy_mode = tool_mode(tool) == "copy"
+    # lexists, not isdir: a dangling link is still something at that path. Treating it
+    # as absent made `make_junction` fail with "link path exists" and left `link`
+    # unable to repair a broken deployment.
+    present = os.path.lexists(link)
+    is_link = present and is_linklike(link)
+
     if copy_mode:
         # copy mode: a real directory the tool reads directly, drift reported by verify
-        if not os.path.lexists(link):
+        if is_link:
+            real = os.path.realpath(link)
+            if not is_under(real, CTX["skills"]):
+                raise RuntimeError(f"copy-mode tool has a link to an external path: {link} -> {real}")
             if dry_run:
                 return "plan"
-            copy_skill(target, link)
-            if not os.path.isdir(link):
-                raise RuntimeError(f"copy deployment failed: {link}")
-            return "linked"
-        if is_linklike(link):
-            raise RuntimeError(f"copy-mode tool has a link at {link}; untarget it first")
-        if _same_identity(link, flavor, target, want):
+            # our own link (possibly dangling): drop it, then deploy the copy
+            remove_junction(link)
+            present = False
+        if present and os.path.isdir(link) and _same_identity(link, flavor, target, want):
             return "ok"
         if dry_run:
             return "plan"
-        _backup_existing(ts, tool, name, link)
-        copy_skill(target, link)
-        return "relinked"
-    if not os.path.isdir(link):
+        bak = _backup_existing(ts, tool, name, link) if present else None
+        try:
+            copy_skill(target, link)
+            if not _same_identity(link, flavor, target, want):
+                raise RuntimeError(f"copy deployment does not match {flavor}: {link}")
+        except Exception:
+            # A half-written copy must never stay: drop it and put the original back.
+            _discard(link)
+            if bak and os.path.isdir(bak) and not os.path.lexists(link):
+                shutil.move(bak, link)
+            raise
+        return "relinked" if bak else "linked"
+
+    if not present:
         if dry_run:
             return "plan"
         make_junction(link, target)
         if not same_path(os.path.realpath(link), target):
             raise RuntimeError(f"link verification failed: {link}")
         return "linked"
-    if is_linklike(link):
-        if same_path(os.path.realpath(link), target):
+    if is_link:
+        real = os.path.realpath(link)
+        if os.path.isdir(real) and same_path(real, target):
             return "ok"
-        if not is_under(os.path.realpath(link), CTX["skills"]):
-            raise RuntimeError(f"refusing to replace external link: {link}")
+        if not is_under(real, CTX["skills"]):
+            raise RuntimeError(f"refusing to replace link to an external path: {link} -> {real}")
+        # ours, but pointing at another flavor or dangling (flavor renamed/removed):
+        # rebuild it. A dangling link holds no content, so nothing to back up.
         if dry_run:
             return "plan"
         remove_junction(link)
@@ -1568,6 +1599,18 @@ def cmd_selftest(args):
         cmd_link(argparse.Namespace(only=None, dry_run=False, ts=next_ts()))
         chk("relink restores", cmd_verify(argparse.Namespace()) == 0)
 
+        # A dangling link (flavor renamed or removed) is still present at that path;
+        # `link` must rebuild it instead of dying on "link path exists".
+        dangling = os.path.join(tools[t0], "same")
+        remove_junction(dangling)
+        stale_flavor = os.path.join(CTX["skills"], "stale-flavor")
+        os.makedirs(stale_flavor)
+        make_junction(dangling, stale_flavor)
+        shutil.rmtree(stale_flavor)
+        chk("link repairs a dangling link",
+            cmd_link(argparse.Namespace(only="same", dry_run=False, ts=next_ts())) == 0
+            and same_path(os.path.realpath(dangling), os.path.join(CTX["skills"], "same")))
+
         cmd_refresh(argparse.Namespace())
         chk("refresh no-op", cmd_verify(argparse.Namespace()) == 0)
 
@@ -1611,6 +1654,30 @@ def cmd_selftest(args):
         chk("copy mode detects drift", rc == 1 and "copy-drift" in out)
         cmd_link(argparse.Namespace(only="copysk", dry_run=False, ts=next_ts()))
         chk("copy mode redeploys", cmd_verify(argparse.Namespace()) == 0)
+
+        # A failed copy must not leave the tool directory empty or half-written:
+        # the original goes back and the partial copy is removed.
+        _write(os.path.join(copy_path, "SKILL.md"),
+               "---\nname: copysk\ndescription: copy demo\n---\nkept\n")
+        before_fail = open(os.path.join(copy_path, "SKILL.md"), encoding="utf-8").read()
+        real_copy = globals()["copy_skill"]
+
+        def broken_copy(src, dst):
+            os.makedirs(dst, exist_ok=True)
+            _write(os.path.join(dst, "partial.md"), "x\n")
+            raise OSError("simulated copy failure")
+
+        globals()["copy_skill"] = broken_copy
+        try:
+            rc_fail = cmd_link(argparse.Namespace(only="copysk", dry_run=False, ts=next_ts()))
+        finally:
+            globals()["copy_skill"] = real_copy
+        restored = os.path.join(copy_path, "SKILL.md")
+        chk("failed copy restores the original",
+            rc_fail == 1
+            and os.path.isfile(restored)
+            and open(restored, encoding="utf-8").read() == before_fail
+            and not os.path.exists(os.path.join(copy_path, "partial.md")))
         shutil.rmtree(copy_path, ignore_errors=True)
         md_r = load_manifest()
         del md_r["skills"]["copysk"]
